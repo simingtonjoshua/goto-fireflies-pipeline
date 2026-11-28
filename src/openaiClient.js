@@ -531,8 +531,16 @@ function recordingIndexesFor(utterances, assignment, book, leg, closerIndexes) {
   utterances.forEach((utterance, index) => {
     const channel = Number(utterance.channel);
     const role = roleOnChannel(assignment, channel, leg);
-    const known = callParties.isKnownPromptPhrase(utterance.text, book);
+    const known = callParties.isKnownPromptPhrase(utterance.text, book)
+      || callParties.isTranscriptRecordingPhrase(utterance.text);
     const system = callParties.isSystemRecordingUtterance(utterance.text, book);
+    const closure = callParties.isOfficeClosureLine(
+      utterance.text,
+      book,
+      leg,
+      role,
+      live.has(channel),
+    );
     const previous = last.get(channel);
     const nextIndex = nextOnChannel.get(index);
     const splitMenu = callParties.isSplitMenuFragment(
@@ -549,13 +557,17 @@ function recordingIndexesFor(utterances, assignment, book, leg, closerIndexes) {
       && callParties.isQueueOrVoicemailCue(previous.utterance.text)
       && RECORDING_CLOSER.test(utterance.text);
     const continuation = continues && (!live.has(channel) || closesVoicemailPrompt);
+    const carrierFollowup = Boolean(previous
+      && callParties.continuesCarrierIntercept(previous.utterance, utterance));
     const asRecording = known
+      || closure
       || splitMenu
       || closerIndexes.has(index)
       || greetingSpan.has(index)
       || role === 'system'
       || (!live.has(channel) && system)
-      || continuation;
+      || continuation
+      || carrierFollowup;
     if (asRecording) {
       recording.add(index);
       last.set(channel, { recording: true, utterance });
@@ -787,7 +799,7 @@ Write a plain-language summary of what actually happened on this call - not a fi
 
 Do not invent details, quotes, prices, products, addresses, appointments, or phone numbers that are not in the metadata or the transcript. Attribute each statement to the speaker who said it. Use a personal name only when the metadata or the transcript gives it.
 
-Never invent a team member's name from the company name. "Budget Blinds" and mishearings of it (Lines, Lions, Blends, Blind) are the business, not a person. If Team Member(s) is unknown, say "a team member".
+Never invent a team member's name from the company name. "Budget Blinds" and mishearings of it (Lines, Lions, Blends, Blind) are the business, not a person. If Team Member(s) is unknown, say "a team member" only when a live person on the team side spoke. A line labeled Recording is not that person. An out-of-office or holiday greeting, and a carrier intercept, are recordings. Do not say a team member answered, informed the caller, or wished them well when no live team member spoke.
 
 Keep every concrete detail the call actually contained, stated plainly and exactly rather than rounded off or compressed:
 - The exact number of windows/doors mentioned and the product(s) discussed together in one clause (e.g. "15 windows, roller shades" - never split the count off on its own like "15.").
@@ -841,7 +853,7 @@ The metadata call type is fixed. Do not change it. Do not add a "Call type" line
 
 Write a plain-language summary of the vendor conversation: orders, pricing, backorders, shipments, accounts, invoices, or what they were pitching. Name the person and company when stated. Budget Blinds is the customer of this vendor, so a missing or wrong shipment is Budget Blinds' issue with the vendor. Do not invent a homeowner, a consultation, or customer next steps unless a specific end customer was actually discussed as a third party.
 
-Keep every concrete detail (PO numbers, order numbers, dates, amounts, ETAs, product names). Do not invent a phone number or any other detail that was not said. Attribute each statement to the speaker who said it. OUTBOUND means the team member placed the call to the vendor. Use the times exactly as given. A one-sided transcript, including a team member waiting on a vendor menu, is still a transcript: say they were on hold or left a message, and do not pretend the recording explained the order. A language menu, branch greeting ("you've reached"), or holiday closure is the other party's phone system, not the team member who dialed. The person who answers that greeting is the outside party. If a "Hold periods detected" line is present, mention it. If it is absent, do not invent a hold.
+Keep every concrete detail (PO numbers, order numbers, dates, amounts, ETAs, product names). Do not invent a phone number or any other detail that was not said. Attribute each statement to the speaker who said it. OUTBOUND means the team member placed the call to the vendor. Use the times exactly as given. A one-sided transcript, including a team member waiting on a vendor menu, is still a transcript: say they were on hold or left a message, and do not pretend the recording explained the order. A language menu, branch greeting ("you've reached"), or holiday closure is the other party's phone system, not the team member who dialed. The person who answers that greeting is the outside party. A carrier intercept ("unable to accept calls", "the number you have dialed") is a phone-company recording, not the customer, and it did not apologize or explain anything. If a "Hold periods detected" line is present, mention it. If it is absent, do not invent a hold.
 
 ${KNOWN_TEAM_NAME_RULE}`;
 
@@ -918,26 +930,58 @@ function customerSpokeIn(rows) {
   return (rows || []).some((row) => row && row.label === 'Customer' && String(row.text || '').trim());
 }
 
+function customerLeftVoicemail(rows) {
+  return (rows || []).some((row) => (
+    row && row.label === 'Customer' && callParties.isSubstantiveCallerUtterance(row.text)
+  ));
+}
+
+function hasLiveTeamSpeech(rows) {
+  return (rows || []).some((row) => (
+    row
+    && row.label
+    && row.label !== 'Recording'
+    && row.label !== 'Customer'
+    && !String(row.label).startsWith('Channel ')
+    && String(row.text || '').trim()
+    && !RECORDING_CLOSER.test(row.text)
+  ));
+}
+
 // Inbound queue then voicemail: recordings plus the caller's message, and no
 // live staff speech. A real two-sided conversation is not this, and a call the
 // phone system says was answered is not this.
 function inboundVoicemailKind({ rows, direction, answered, reachedVoicemail }) {
   if (answered === true || direction === 'OUTBOUND') return null;
   if (rowsAreTwoSidedConversation(rows)) return null;
-  const customerSpoke = customerSpokeIn(rows);
+  if (hasLiveTeamSpeech(rows)) return null;
+  const customerSpoke = customerLeftVoicemail(rows);
   const cued = (rows || []).some((row) => (
-    row && row.label === 'Recording' && callParties.isQueueOrVoicemailCue(row.text)
+    row && row.label === 'Recording' && (
+      callParties.isQueueOrVoicemailCue(row.text)
+      || callParties.isClosureAnnouncement(row.text)
+      || callParties.isCarrierIntercept(row.text)
+    )
   ));
-  if (!(reachedVoicemail || (customerSpoke && cued))) return null;
+  // A holiday or queue greeting with nobody on the line is still unanswered
+  // when GoTo never raised a voicemail event.
+  if (!(reachedVoicemail || cued)) return null;
   return customerSpoke ? 'message' : 'greeting';
+}
+
+function carrierInterceptCall(rows, direction) {
+  if (direction !== 'OUTBOUND') return false;
+  const carrier = (rows || []).some((row) => row && callParties.isCarrierIntercept(row.text));
+  if (!carrier) return false;
+  return !customerLeftVoicemail(rows);
 }
 
 function answeredFactLine(answered, twoSided, voicemailKind) {
     if (voicemailKind === 'message') {
-          return 'Answered: no. No representative joined this call. The caller reached the queue and voicemail and left a message. Say that they left a voicemail, including what they asked for and any callback number they gave. Do not claim that anyone from the office joined the call.';
+          return 'Answered: no. No representative joined this call. The caller reached the queue and voicemail and left a message. Say that they left a voicemail, including what they asked for and any callback number they gave. Do not claim that anyone from the office joined the call. An out-of-office or holiday greeting is a recording, not a team member who answered or wished the caller well.';
     }
     if (voicemailKind === 'greeting') {
-          return 'Answered: no. No representative joined this call. The caller reached the queue or voicemail. Do not describe a live conversation with staff.';
+          return 'Answered: no. No representative joined this call. The caller reached the queue, voicemail, or an out-of-office greeting and did not leave a message. Do not describe a live conversation with staff. Do not say a team member answered, spoke, or informed the caller.';
     }
     if (twoSided) {
           return 'Answered: the transcript is a two-sided conversation. Describe what was said. Do not write that the call was not answered.';
@@ -1074,11 +1118,17 @@ function routedAwayFact(routedAway) {
   return 'Other franchise: the person who answered is not on our roster. Say the call was answered by another Budget Blinds location. Do not say our team booked a consultation. This call was routed away and is not our lead.';
 }
 
-function customerContextLines({ direction, answered, twoSided, voicemailKind, csrPath, externalNumber, externalName, callCreated, callEnded, rows, holdHandoff, routedAway }) {
+function carrierFactLine(carrier) {
+  if (!carrier) return null;
+  return 'Far end: a carrier intercept recording (for example "unable to accept calls" or "the number you have dialed"). That recording is not the customer. Do not say the customer spoke, apologized, or expressed anything.';
+}
+
+function customerContextLines({ direction, answered, twoSided, voicemailKind, csrPath, externalNumber, externalName, callCreated, callEnded, rows, holdHandoff, routedAway, carrier }) {
   return [
     'Fixed facts (do not change these):',
     `Call direction: ${direction || 'unknown'} (OUTBOUND = a Budget Blinds team member placed this call to the customer; INBOUND = the outside party called Budget Blinds. Do not call them the customer when they are a coworker. Never describe an outbound call as something the customer did)`,
     answeredFactLine(answered, twoSided, voicemailKind),
+    carrierFactLine(carrier),
     routedAwayFact(routedAway),
     `Team member path (in order, if transferred/parked): ${(csrPath || []).join(' -> ') || 'unknown'}`,
     formatHoldHandoffLine(holdHandoff),
@@ -1102,7 +1152,7 @@ function partyIdentity(classified) {
   return classified.partyName;
 }
 
-function typedContextLines({ classified, direction, answered, twoSided, voicemailKind, csrPath, externalNumber, externalName, callCreated, callEnded, rows, holdHandoff, routedAway }) {
+function typedContextLines({ classified, direction, answered, twoSided, voicemailKind, csrPath, externalNumber, externalName, callCreated, callEnded, rows, holdHandoff, routedAway, carrier }) {
   const identity = partyIdentity(classified);
   const who = identity || (classified.type === 'vendor' ? 'the vendor' : 'the other team member');
   const directionLine = classified.type === 'unknown'
@@ -1122,6 +1172,7 @@ function typedContextLines({ classified, direction, answered, twoSided, voicemai
     partyLine,
     directionLine,
     answeredFactLine(answered, twoSided, voicemailKind),
+    carrierFactLine(carrier),
     routedAwayFact(routedAway),
     `Team member path (in order, if transferred/parked): ${(csrPath || []).join(' -> ') || 'unknown'}`,
     formatHoldHandoffLine(holdHandoff),
@@ -1154,6 +1205,7 @@ function buildSummaryMessages({
     const rows = allTranscriptRows(guard.legRecords);
     const twoSided = rowsAreTwoSidedConversation(rows);
     const voicemailKind = inboundVoicemailKind({ rows, direction, answered, reachedVoicemail });
+    const carrier = carrierInterceptCall(rows, direction);
     const classified = callType.classifyCall({
       rows,
       legRecords: guard.legRecords,
@@ -1170,10 +1222,10 @@ function buildSummaryMessages({
     const routedAway = callIntent.transcriptShowsOtherFranchise(conversationText, direction);
     const contextLines = classified.type === 'customer'
       ? customerContextLines({
-        direction, answered, twoSided, voicemailKind, csrPath, externalNumber, externalName, callCreated, callEnded, rows, holdHandoff, routedAway,
+        direction, answered, twoSided, voicemailKind, csrPath, externalNumber, externalName, callCreated, callEnded, rows, holdHandoff, routedAway, carrier,
       })
       : typedContextLines({
-        classified, direction, answered, twoSided, voicemailKind, csrPath, externalNumber, externalName, callCreated, callEnded, rows, holdHandoff, routedAway,
+        classified, direction, answered, twoSided, voicemailKind, csrPath, externalNumber, externalName, callCreated, callEnded, rows, holdHandoff, routedAway, carrier,
       });
     return {
           system: systemPromptFor(classified.type),
@@ -1185,6 +1237,9 @@ function buildSummaryMessages({
           partyRole: classified.partyRole || null,
           callTypeSource: classified.source,
           voicemail: Boolean(voicemailKind),
+          voicemailKind,
+          messageLeft: voicemailKind === 'message',
+          carrier,
           holdHandoff,
           routedAway,
     };
@@ -1205,9 +1260,39 @@ function guardVoicemailSummary(summary, options = {}) {
   text = text.replace(/\b([A-Z][a-z]+(?: [A-Z][a-z]+)?) from Budget Blinds answered(?: the call)?\b/g, 'The caller reached the voicemail');
   text = text.replace(/\breached (?:a |the )?(?:budget blinds )?team member\b/gi, 'reached the voicemail');
   text = text.replace(/\b(?:a|the) team member (?:who )?informed\b/gi, 'the recorded greeting informed');
+  text = text.replace(/\bholiday greeting from (?:a|the) team member\b/gi, 'recorded holiday greeting');
+  text = text.replace(/\b(?:a|the) team member (?:then )?wished\b/gi, 'the recorded greeting wished');
+  text = text.replace(/\b(?:a|the) team member (?:then )?(?:stated|said|told|explained|mentioned|noted|added)\b/gi, 'the recorded greeting said');
   text = text.replace(/\bwas reached the voicemail\b/gi, 'reached the voicemail');
-  if (!/\b(voicemail|left a message|reached the queue|recorded greeting)\b/i.test(text)) {
-    text = `The caller reached the queue and voicemail and left a message. ${text}`.trim();
+  if (options.messageLeft === false) {
+    text = text.replace(/\bleft (?:a )?(?:voicemail|message)\b/gi, 'did not leave a message');
+  }
+  if (!/\b(voicemail|left a message|did not leave a message|no message|reached the queue|recorded greeting)\b/i.test(text)) {
+    if (options.messageLeft === false) {
+      text = `The caller reached a recorded greeting and did not leave a message. ${text}`.trim();
+    } else {
+      text = `The caller reached the queue and voicemail and left a message. ${text}`.trim();
+    }
+  }
+  return text;
+}
+
+// A carrier intercept is not the customer apologizing. Used when the far end
+// never actually spoke.
+function guardCarrierSummary(summary, options = {}) {
+  if (!options.carrier) return String(summary || '').trim();
+  let text = String(summary || '').trim();
+  text = text.replace(
+    /\b(?:the )?customer expressed (?:their |an )?apolog(?:y|ies)\b/gi,
+    'a carrier recording played',
+  );
+  text = text.replace(/\b(?:the )?customer (?:apologized|apologised)\b/gi, 'a carrier recording played');
+  text = text.replace(
+    /\b(?:a|the) customer (?:then )?(?:stated|said|informed|explained|mentioned|told)\b/gi,
+    'the carrier recording said',
+  );
+  if (!/\b(carrier|unable to accept|intercept|recording)\b/i.test(text)) {
+    text = `A carrier recording answered the call. ${text}`.trim();
   }
   return text;
 }
@@ -1408,7 +1493,8 @@ async function summarizeInteraction({
   const model = await interpretation;
   const rawSummary = summary;
   summary = callType.stripSummaryHeaders(summary);
-  summary = guardVoicemailSummary(summary, { voicemail: built.voicemail });
+  summary = guardVoicemailSummary(summary, { voicemail: built.voicemail, messageLeft: built.messageLeft });
+  summary = guardCarrierSummary(summary, { carrier: built.carrier });
   summary = guardHoldHandoffSummary(summary, built.holdHandoff);
   summary = guardRoutedAwaySummary(summary, { routedAway: built.routedAway });
   const tags = tagsFor(built, summary, { direction, answered, reachedVoicemail }, model, rawSummary);
@@ -1423,6 +1509,7 @@ module.exports = {
   buildNoTranscriptSummary,
   buildSummaryMessages,
   guardVoicemailSummary,
+  guardCarrierSummary,
   guardHoldHandoffSummary,
   guardRoutedAwaySummary,
   lookupContactName,
