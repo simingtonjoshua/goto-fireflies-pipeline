@@ -117,6 +117,41 @@ const ALWAYS_SYSTEM = [
   /\bnumber we will call you back\b/i,
 ];
 
+// Labeled as Recording in the transcript and the summary. Kept off
+// isSystemRecordingUtterance so a holiday-only or carrier-only call stays as
+// substantive for grouping as it was before these phrases were recognized.
+const VOICEMAIL_PROMPT = [
+  /\bleave your name\b/i,
+  /\btelephone number and (?:your )?zip code\b/i,
+];
+
+// Phone-company intercepts. "Unable to accept calls" and "the number you have
+// dialed" are not the person who was called. Not tied to one carrier's script.
+const CARRIER_INTERCEPT = [
+  /\bunable to accept (?:any )?calls\b/i,
+  /\bnot accepting calls\b/i,
+  /\bthe number you (?:have |'ve )?(?:just )?(?:dialed|dialled)\b/i,
+  /\byou have reached a number\b/i,
+  /\b(?:cannot|can't|can not) be completed as dialed\b/i,
+  /\ball circuits are busy\b/i,
+  /\bthis number is (?:no longer |not )?in service\b/i,
+  /\bnumber (?:has been |is )disconnected\b/i,
+];
+
+// Office-closure greetings. The holiday name and the return date change; the
+// shape does not. A live "I'll be out of the office" is not this.
+const OFFICE_CLOSURE = [
+  /\bout of the office\b/i,
+  /\boffice (?:is|will be) closed\b/i,
+  /\b(?:we|our (?:team|office|customer service(?: team)?)) (?:is|are|will be) closed\b/i,
+  /\bclosed for the holiday\b/i,
+  /\bwill return on\b/i,
+  /\breturn to the office on\b/i,
+  /\bhappy holidays\b/i,
+  /\bholiday (?:greeting|hours|closure|schedule|message)\b/i,
+  /\b(?:we|our office) (?:wish|hope) you\b/i,
+];
+
 const SCRIPT_UNLESS_LIVE = [
   /\bthank you for calling\b/i,
   /\bit'?s a (?:great|good) day here\b/i,
@@ -248,10 +283,58 @@ function isVoicemailBoundary(text) {
   const value = String(text || '').trim();
   if (/^(?:[\[(])?\s*(?:beep|tone)\s*(?:[\])])?\s*[.!]?\s*$/i.test(value)) return true;
   if (/\b(?:after the tone|at the tone)\b/i.test(value)) return true;
-  if (/\bplease leave (?:your name|(?:a |your )?message|a voicemail)\b/i.test(value)) return true;
-  if (/\bleave a (?:message|voicemail)\b/i.test(value)) return true;
+  if (/\bleave (?:your |a )?(?:name|message|voicemail)\b/i.test(value)) return true;
+  if (/\btelephone number and (?:your )?zip code\b/i.test(value)) return true;
   if (/\bwhen you have finished recording\b/i.test(value)) return true;
   return false;
+}
+
+function isCarrierIntercept(text) {
+  return matchesAny(CARRIER_INTERCEPT, String(text || ''));
+}
+
+// A caller saying "I'll be out of the office, call me back" is their message.
+// "Our customer service team is out of the office" is the greeting.
+function isClosureAnnouncement(text, roster) {
+  const value = String(text || '');
+  if (!value.trim() || !matchesAny(OFFICE_CLOSURE, value)) return false;
+  if (isLivePersonIntro(value, roster)) return false;
+  if (/\b(?:please call me|call me back|i'm calling|i am calling|my name is)\b/i.test(value)) return false;
+  if (/\b(?:i'm|i am|i will|i'll|i've|i have)\b/i.test(value) && !/\b(?:we|our)\b/i.test(value)) return false;
+  return true;
+}
+
+// Always a recording in the labeled transcript. Not used for call grouping.
+function isTranscriptRecordingPhrase(text) {
+  const value = String(text || '');
+  return isCarrierIntercept(value) || matchesAny(VOICEMAIL_PROMPT, value);
+}
+
+// Nobody answered: an out-of-office or holiday line is the greeting, on either
+// channel. Someone answered: it is the greeting only until that person speaks,
+// and a customer's own "happy holidays" stays theirs.
+function isOfficeClosureLine(text, roster, leg, role, liveOnChannel) {
+  if (!isClosureAnnouncement(text, roster)) return false;
+  if (!rosterMemberOnLeg(leg, roster)) return true;
+  if (role === 'customer') return false;
+  return !liveOnChannel;
+}
+
+function continuesCarrierIntercept(previous, current) {
+  if (!previous || !current || !isCarrierIntercept(previous.text)) return false;
+  const text = String(current.text || '').trim();
+  if (!text) return false;
+  const gap = (Number(current.startTimeMs) || 0) - (Number(previous.startTimeMs) || 0);
+  if (!Number.isFinite(gap) || gap < 0 || gap > CONTINUATION_GAP_MS) return false;
+  return /\b(?:please try|try your call|try again|hang up|dial again|check the number|we(?:'re| are) sorry|this is a recording)\b/i.test(text);
+}
+
+function isSubstantiveCallerUtterance(text) {
+  const value = String(text || '').trim();
+  if (!value) return false;
+  if (/^(?:thanks|thank you)[.!]?$/i.test(value)) return false;
+  if (/^(?:hello|hi|hey)[.!?]*$/i.test(value)) return false;
+  return true;
 }
 
 function isGreetingAnchor(text, roster) {
@@ -261,6 +344,7 @@ function isGreetingAnchor(text, roster) {
   if (/\bit'?s a (?:great|good) day\b/i.test(value)) return true;
   if (/\bthis call may be (?:recorded|monitored)\b/i.test(value)) return true;
   if (/\bbest in custom blinds\b/i.test(value)) return true;
+  if (isClosureAnnouncement(value, roster)) return true;
   return isKnownPromptPhrase(value, roster);
 }
 
@@ -289,7 +373,12 @@ function preBeepGreetingIndexes(utterances, roster, leg) {
   });
   for (const group of byChannel.values()) {
     if (!isGreetingAnchor(utterances[group[0]].text, roster)) continue;
-    const boundaries = group.filter((index) => isVoicemailBoundary(utterances[index].text));
+    // A closure line ("out of the office", "will return on", "happy holidays")
+    // ends the greeting the same way a beep does, so a new sentence between
+    // the open and that line stays part of the recording.
+    const boundaries = group.filter((index) => (
+      isVoicemailBoundary(utterances[index].text) || isClosureAnnouncement(utterances[index].text, roster)
+    ));
     if (!boundaries.length) continue;
     const end = Math.max(...boundaries);
     let sawIntro = false;
@@ -355,7 +444,7 @@ function continuesRecordingPrompt(previous, current, roster) {
 }
 
 function systemRecordingPromptLine() {
-  return 'System recordings (never a live person, even if a name is spoken): the "this call may be recorded" announcement, the "thank you for calling" / "it\'s a great day here" greeting, the "we are currently assisting other callers" queue message and its continuation ("your call is very important to us", "please stay on the line"), the "best in custom blinds" tagline, the queue apology ("we apologize for the extended wait", "our representatives are currently helping other customers", "we will call you as soon as possible"), the after-hours greeting in Joshua\'s voice that asks the caller to leave their name, "if you have reached this message", carrier voicemail prompts ("your call has been forwarded to voicemail", "automated voice messaging system", "mailbox is full", "at the tone, please record your message", "when you have finished recording, you may hang up", "please leave a message after the tone"), the "no call parked on that extension" message, business-hours messages, IVR menus ("press 1", "press one", "if you would like to schedule a free in-home consultation", "for all other calls"), vendor hold queues ("estimated wait time", "save your place in line", "welcome to Bright"), prompts that ask the caller to enter a zip code, "Music" and "Beep" tokens, and any greeting played before the voicemail beep when no roster member answered, even if that greeting\'s wording is new.';
+  return 'System recordings (never a live person, even if a name is spoken): the "this call may be recorded" announcement, the "thank you for calling" / "it\'s a great day here" greeting, the "we are currently assisting other callers" queue message and its continuation ("your call is very important to us", "please stay on the line"), the "best in custom blinds" tagline, the queue apology ("we apologize for the extended wait", "our representatives are currently helping other customers", "we will call you as soon as possible"), the after-hours greeting in Joshua\'s voice that asks the caller to leave their name, "if you have reached this message", carrier voicemail prompts ("your call has been forwarded to voicemail", "automated voice messaging system", "mailbox is full", "at the tone, please record your message", "when you have finished recording, you may hang up", "please leave a message after the tone"), the "no call parked on that extension" message, business-hours messages, IVR menus ("press 1", "press one", "if you would like to schedule a free in-home consultation", "for all other calls"), vendor hold queues ("estimated wait time", "save your place in line", "welcome to Bright"), prompts that ask the caller to enter a zip code, "Music" and "Beep" tokens, and any greeting played before the voicemail beep when no roster member answered, even if that greeting\'s wording is new. Out-of-office and holiday greetings are recordings whatever the holiday is: "out of the office", "office is closed", "closed for the holiday", "will return on" a date, "happy holidays", and the lines between the open and that greeting when no roster member answered. They are not a team member. Carrier intercepts ("unable to accept calls", "the number you have dialed", "you have reached a number", "not in service", "cannot be completed as dialed") are recordings, not the customer.';
 }
 
 // Queue and voicemail wording, used to tell a one-sided inbound message apart
@@ -373,6 +462,13 @@ function isQueueOrVoicemailCue(text) {
     || /\bas soon as possible\b/i.test(value)
     || /\bwe apologize\b/i.test(value)
     || /\bcompany-wide training\b/i.test(value)
+    || /\bout of the office\b/i.test(value)
+    || /\bhappy holidays\b/i.test(value)
+    || /\bwill return on\b/i.test(value)
+    || /\boffice (?:is|will be) closed\b/i.test(value)
+    || /\bclosed for the holiday\b/i.test(value)
+    || /\bunable to accept (?:any )?calls\b/i.test(value)
+    || /\bthe number you (?:have |'ve )?(?:dialed|dialled)\b/i.test(value)
     || /^(?:[\[(])?\s*(?:beep|tone)\s*(?:[\])])?\s*[.!]?\s*$/i.test(value.trim());
 }
 
@@ -1990,7 +2086,13 @@ module.exports = {
   isKnownPromptPhrase,
   isSplitMenuFragment,
   continuesRecordingPrompt,
+  continuesCarrierIntercept,
   isQueueOrVoicemailCue,
+  isCarrierIntercept,
+  isClosureAnnouncement,
+  isOfficeClosureLine,
+  isTranscriptRecordingPhrase,
+  isSubstantiveCallerUtterance,
   preBeepGreetingIndexes,
   isExternalBusinessGreeting,
   systemRecordingPromptLine,

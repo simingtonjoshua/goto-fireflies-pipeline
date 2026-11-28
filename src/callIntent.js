@@ -57,6 +57,7 @@ const OUTCOME_SUGGESTIONS = [
   'booked/rescheduled appointment',
   'transferred',
   'voicemail left',
+  'no message',
   'no answer',
   'resolved',
   'callback promised',
@@ -230,7 +231,7 @@ Definitions:
 - Wrong number: the caller reached the wrong place.
 - No conversation or no transcript: missed, abandoned, silent, or no transcript. Use this only when there is nothing to classify. If both a team member and the other party have live lines in the transcript, do not choose this intent. Do not use "no answer", "voicemail", or "abandoned" as the outcome of that call.
 
-outcome is one short line. Prefer one of: ${outcomes}. You may add a brief specific detail after it. Do not write the call summary.
+outcome is one short line. Prefer one of: ${outcomes}. You may add a brief specific detail after it. Do not write the call summary. A recorded greeting, voicemail, out-of-office or holiday message, or carrier intercept is not a live conversation and is not "info given". If the caller left a message, the outcome is "voicemail left". If the caller reached a greeting and left no message, the outcome is "no message" or "abandoned", not "voicemail left".
 
 routedAway is true only when this call was sent to another Budget Blinds franchise or territory (zip-code call tracking, a named team such as Schab, "wrong franchise", another city's franchise, or a person who is not on our roster answering after the national zip-code prompt). Our own Sacramento office is not routed away. The zip-code prompt by itself, including a voicemail after it, is not routed away.
 
@@ -352,6 +353,55 @@ function withLiveConversationFacts(input = {}) {
     reachedVoicemail: false,
     liveConversation: true,
   };
+}
+
+const NO_MESSAGE_SUMMARY = /\b(?:no message (?:was )?left|did not leave (?:a )?(?:message|voicemail)|didn'?t leave (?:a )?(?:message|voicemail)|didnt leave (?:a )?(?:message|voicemail)|without leaving (?:a )?(?:message|voicemail)|left no (?:message|voicemail)|hung up without leaving)\b/i;
+
+function customerLeftSubstantiveMessage(text) {
+  return labeledTranscriptRows(text).some((row) => (
+    row.label === 'Customer' && callParties.isSubstantiveCallerUtterance(row.text)
+  ));
+}
+
+function recordingLooksUnanswered(text) {
+  const rows = labeledTranscriptRows(text);
+  if (!rows.length) return false;
+  const teamSpoke = rows.some((row) => {
+    if (!row.label || !row.text) return false;
+    if (row.label === 'Recording' || row.label === 'Customer' || row.label.startsWith('Channel ')) return false;
+    if (LIVE_CLOSER.test(row.text)) return false;
+    return true;
+  });
+  if (teamSpoke) return false;
+  const book = roster.getRoster();
+  return rows.some((row) => (
+    callParties.isQueueOrVoicemailCue(row.text)
+    || callParties.isCarrierIntercept(row.text)
+    || callParties.isClosureAnnouncement(row.text, book)
+  ));
+}
+
+// A greeting or intercept with no live team member. Outcome follows whether
+// the caller actually left a message, not whether the recording talked.
+function applyRecordingOnlyOutcome(outcome, input) {
+  if (!input.hasTranscript) return outcome;
+  if (/\brouted away to another franchisee\b/i.test(String(outcome || ''))) return outcome;
+  if (transcriptShowsLiveConversation(input.transcriptText)) return outcome;
+
+  const summary = String(input.summary || '');
+  const summarySaysNoMessage = NO_MESSAGE_SUMMARY.test(summary);
+  const left = customerLeftSubstantiveMessage(input.transcriptText);
+  const recordingCall = Boolean(input.voicemail)
+    || Boolean(input.reachedVoicemail)
+    || recordingLooksUnanswered(input.transcriptText);
+  if (!recordingCall && !(summarySaysNoMessage && /\bvoicemail left\b/i.test(outcome))) return outcome;
+
+  if (!left || summarySaysNoMessage) {
+    if (/\b(?:voicemail left|info given)\b/i.test(outcome)) return 'no message';
+    return outcome;
+  }
+  if (/\b(?:info given|resolved|no answer|abandoned|no message)\b/i.test(outcome)) return 'voicemail left';
+  return outcome;
 }
 
 function outcomeContradictsLiveConversation(outcome) {
@@ -477,6 +527,7 @@ function finalizeTags(input = {}) {
   if (otherFranchise) outcome = ROUTED_PHRASE;
   else if (routedAway) outcome = ensureRoutedOutcome(outcome);
   if (externalBusiness && saidWrongNumber && /wrong number/i.test(outcome)) outcome = 'info given';
+  outcome = applyRecordingOnlyOutcome(outcome, input);
 
   let adjustedType = callTypeAfterIntent(input.callType, intent);
   if (externalBusiness && adjustedType !== 'internal') adjustedType = 'vendor';
