@@ -225,8 +225,26 @@
 // numbers to a name and role. That identity is a fixed fact in the prompt, the
 // outside-party transcript lines are labeled with it, and the note stays
 // summary + recording link only.
+// 15) OFFICE GREETING AFTER THE BEEP (2026-12-03). The greeting span stopped at
+// the first "please leave a message", and it never opened at all when the
+// caller hung up before that prompt. Capitalized fragments of the same
+// recording — "Thank you for your patience.", "Excluding holidays.",
+// "Telephone" — fell through to the empty team channel and were labeled
+// Team Member. A thank-you and "bye bye" on the other channel were labeled
+// Customer. The model then said a team member answered, or that the customer
+// expressed gratitude, and a greeting-only call was typed Customer. The span
+// now keeps the unanswered office channel (and a courtesy-only other channel)
+// as Recording until a person speaks. The summary guard still rewrites a model
+// that narrates those lines as a person.
 
 const fetch = require('node-fetch');
+
+let completionOverride = null;
+
+function setCompletionForTests(fn) {
+  completionOverride = typeof fn === 'function' ? fn : null;
+}
+
 const driveClient = require('./driveClient');
 const callParties = require('./callParties');
 const roster = require('./roster');
@@ -799,7 +817,7 @@ Write a plain-language summary of what actually happened on this call - not a fi
 
 Do not invent details, quotes, prices, products, addresses, appointments, or phone numbers that are not in the metadata or the transcript. Attribute each statement to the speaker who said it. Use a personal name only when the metadata or the transcript gives it.
 
-Never invent a team member's name from the company name. "Budget Blinds" and mishearings of it (Lines, Lions, Blends, Blind) are the business, not a person. If Team Member(s) is unknown, say "a team member" only when a live person on the team side spoke. A line labeled Recording is not that person. An out-of-office or holiday greeting, and a carrier intercept, are recordings. Do not say a team member answered, informed the caller, or wished them well when no live team member spoke.
+Never invent a team member's name from the company name. "Budget Blinds" and mishearings of it (Lines, Lions, Blends, Blind) are the business, not a person. If Team Member(s) is unknown, say "a team member" only when a live person on the team side spoke. A line labeled Recording is not that person. An out-of-office, holiday, training, hours, or other recorded office greeting, and a carrier intercept, are recordings. A fragment of that greeting, a patience or thank-you line, and a goodbye in the recording are the recording. Do not say a team member answered, informed, confirmed, or acknowledged the caller, and do not say the customer expressed gratitude or said goodbye, when no live team member spoke.
 
 Keep every concrete detail the call actually contained, stated plainly and exactly rather than rounded off or compressed:
 - The exact number of windows/doors mentioned and the product(s) discussed together in one clause (e.g. "15 windows, roller shades" - never split the count off on its own like "15.").
@@ -956,11 +974,13 @@ function inboundVoicemailKind({ rows, direction, answered, reachedVoicemail }) {
   if (rowsAreTwoSidedConversation(rows)) return null;
   if (hasLiveTeamSpeech(rows)) return null;
   const customerSpoke = customerLeftVoicemail(rows);
+  const book = roster.getRoster();
   const cued = (rows || []).some((row) => (
     row && row.label === 'Recording' && (
       callParties.isQueueOrVoicemailCue(row.text)
-      || callParties.isClosureAnnouncement(row.text)
+      || callParties.isClosureAnnouncement(row.text, book)
       || callParties.isCarrierIntercept(row.text)
+      || callParties.isGreetingAnchor(row.text, book)
     )
   ));
   // A holiday or queue greeting with nobody on the line is still unanswered
@@ -981,7 +1001,7 @@ function answeredFactLine(answered, twoSided, voicemailKind) {
           return 'Answered: no. No representative joined this call. The caller reached the queue and voicemail and left a message. Say that they left a voicemail, including what they asked for and any callback number they gave. Do not claim that anyone from the office joined the call. An out-of-office or holiday greeting is a recording, not a team member who answered or wished the caller well.';
     }
     if (voicemailKind === 'greeting') {
-          return 'Answered: no. No representative joined this call. The caller reached the queue, voicemail, or an out-of-office greeting and did not leave a message. Do not describe a live conversation with staff. Do not say a team member answered, spoke, or informed the caller.';
+          return 'Answered: no. No representative joined this call. The caller reached the queue, voicemail, or an out-of-office greeting and did not leave a message. Do not describe a live conversation with staff. Do not say a team member answered, spoke, informed, confirmed, or acknowledged the caller. Do not say the customer expressed gratitude or said goodbye. A training announcement, a business-hours line, and any thank-you in the recording are the recording.';
     }
     if (twoSided) {
           return 'Answered: the transcript is a two-sided conversation. Describe what was said. Do not write that the call was not answered.';
@@ -1252,6 +1272,10 @@ function guardVoicemailSummary(summary, options = {}) {
   let text = String(summary || '').trim();
   text = text.replace(/\b(?:was|were|got|been)\s+connected to (?:a |the )?(?:budget blinds )?team member\b/gi, 'reached the voicemail');
   text = text.replace(/\bconnected to (?:a |the )?(?:budget blinds )?team member\b/gi, 'reached the voicemail');
+  text = text.replace(
+    /\bwas answered by (?:a |the )?(?:budget blinds )?team member,?\s+who\b/gi,
+    'reached a recorded greeting that',
+  );
   text = text.replace(/\banswered by (?:a |the )?(?:budget blinds )?team member\b/gi, 'reached the voicemail');
   text = text.replace(/\bspoke with (?:a |the )?(?:budget blinds )?team member\b/gi, 'left a voicemail');
   text = text.replace(/\bspeaking with (?:a |the )?(?:budget blinds )?team member\b/gi, 'leaving a voicemail');
@@ -1262,10 +1286,13 @@ function guardVoicemailSummary(summary, options = {}) {
   text = text.replace(/\b(?:a|the) team member (?:who )?informed\b/gi, 'the recorded greeting informed');
   text = text.replace(/\bholiday greeting from (?:a|the) team member\b/gi, 'recorded holiday greeting');
   text = text.replace(/\b(?:a|the) team member (?:then )?wished\b/gi, 'the recorded greeting wished');
-  text = text.replace(/\b(?:a|the) team member (?:then )?(?:stated|said|told|explained|mentioned|noted|added)\b/gi, 'the recorded greeting said');
+  text = text.replace(/\b(?:a|the) team member (?:then )?(?:acknowledged|confirmed|requested|assured|asked|stated|said|told|explained|mentioned|noted|added)\b/gi, 'the recorded greeting said');
   text = text.replace(/\bwas reached the voicemail\b/gi, 'reached the voicemail');
   if (options.messageLeft === false) {
     text = text.replace(/\bleft (?:a )?(?:voicemail|message)\b/gi, 'did not leave a message');
+    text = text.replace(/[^.?!]*\b(?:the )?customer expressed gratitude\b[^.?!]*[.?!]?/gi, 'The recorded greeting included a thank-you.');
+    text = text.replace(/\b(?:the )?customer said goodbye\b/gi, 'the recording ended');
+    text = text.replace(/\bbefore saying goodbye\b/gi, '');
   }
   if (!/\b(voicemail|left a message|did not leave a message|no message|reached the queue|recorded greeting)\b/i.test(text)) {
     if (options.messageLeft === false) {
@@ -1458,31 +1485,36 @@ async function summarizeInteraction({
 
   const userPrompt = built.user;
 
-  const res = await fetch(OPENAI_URL, {
-        method: 'POST',
-        headers: {
-                Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-                'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-                model: MODEL,
-                temperature: 0.2,
-                messages: [
-                  { role: 'system', content: built.system },
-                  { role: 'user', content: userPrompt },
-                        ],
-        }),
-  });
+  let summary;
+  if (completionOverride) {
+    summary = String(await completionOverride(built) || '').trim();
+  } else {
+    const res = await fetch(OPENAI_URL, {
+          method: 'POST',
+          headers: {
+                  Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+                  'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+                  model: MODEL,
+                  temperature: 0.2,
+                  messages: [
+                    { role: 'system', content: built.system },
+                    { role: 'user', content: userPrompt },
+                          ],
+          }),
+    });
 
-  if (!res.ok) {
-        throw new Error(`OpenAI summarization failed (${res.status}): ${await res.text()}`);
-  }
-
-  const data = await res.json();
-    let summary = data.choices?.[0]?.message?.content?.trim();
-    if (!summary) {
-          throw new Error(`OpenAI response had no summary content: ${JSON.stringify(data)}`);
+    if (!res.ok) {
+          throw new Error(`OpenAI summarization failed (${res.status}): ${await res.text()}`);
     }
+
+    const data = await res.json();
+    summary = data.choices?.[0]?.message?.content?.trim();
+  }
+  if (!summary) {
+        throw new Error('OpenAI response had no summary content');
+  }
 
   // Defensive strip (added 2026-07-21, see header comment item 8): kept as a safety net
   // even after the item-9 format redesign removed the three rigid categories - in case
@@ -1513,5 +1545,6 @@ module.exports = {
   guardHoldHandoffSummary,
   guardRoutedAwaySummary,
   lookupContactName,
+  setCompletionForTests,
   formatCallNote: callType.formatCallNote,
 };

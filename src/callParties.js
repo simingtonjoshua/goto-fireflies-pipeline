@@ -329,11 +329,22 @@ function continuesCarrierIntercept(previous, current) {
   return /\b(?:please try|try your call|try again|hang up|dial again|check the number|we(?:'re| are) sorry|this is a recording)\b/i.test(text);
 }
 
+// Thank-you and goodbye lines that belong to a played greeting. A caller who
+// only says these during an unanswered greeting did not leave a message.
+function isRecordingCourtesy(text) {
+  const value = String(text || '').trim();
+  if (!value) return false;
+  if (/^(?:thanks|thank you)(?:\s+so\s+much)?(?:\s+for\s+your\s+(?:time|patience|call))?[.!]?\s*$/i.test(value)) return true;
+  if (/^(?:bye|goodbye|bye[-\s]?bye)[.!]?\s*$/i.test(value)) return true;
+  return false;
+}
+
 function isSubstantiveCallerUtterance(text) {
   const value = String(text || '').trim();
   if (!value) return false;
+  if (isRecordingCourtesy(value)) return false;
   if (/^(?:thanks|thank you)[.!]?$/i.test(value)) return false;
-  if (/^(?:hello|hi|hey)[.!?]*$/i.test(value)) return false;
+  if (/^(?:hello|hi|hey|bye|goodbye|bye[-\s]?bye)[.!?]*$/i.test(value)) return false;
   return true;
 }
 
@@ -358,10 +369,35 @@ function rosterMemberOnLeg(leg, roster) {
   return false;
 }
 
-// No roster member answered, and this channel opens with a greeting and later
-// hits a voicemail beep or "please leave a message". Lines in between stay part
-// of the greeting even when the wording is new. A live introduction ends the
-// greeting. A channel that starts with the caller does not.
+// A person joining, or the caller leaving a real message, on the greeting
+// channel. Office announcements ("we will return", "excluding holidays",
+// "thank you for your patience") are not this. "We can do Thursday" is.
+function isLiveAgentTurn(text, roster) {
+  const value = String(text || '');
+  if (!value.trim()) return false;
+  if (isRecordingCourtesy(value)) return false;
+  if (isKnownPromptPhrase(value, roster)) return false;
+  if (isClosureAnnouncement(value, roster)) return false;
+  if (isTranscriptRecordingPhrase(value)) return false;
+  if (isVoicemailBoundary(value)) return false;
+  if (isLivePersonIntro(value, roster)) return true;
+  if (looksLikeLiveTurn(value, roster)) return true;
+  if (/\?/.test(value) && !/\bpress\b/i.test(value)) return true;
+  if (/\b(?:how can i help|let me|i can|we can|may i|what(?:'s| is) your)\b/i.test(value)) return true;
+  if (/\b(?:please call me|call me back|my name is|my name's|i'm calling|i am calling|i was calling|i need|i want|i'd like|i would like)\b/i.test(value)) return true;
+  if (/\b(?:i'm|i am|i will|i'll|i've|i have|my)\b/i.test(value) && !/\b(?:we|our)\b/i.test(value)) return true;
+  return false;
+}
+
+// No roster member answered, and this channel opens with a greeting. Every
+// later line on that channel stays part of the recording — including an
+// ad-hoc announcement, a fragment split off the previous sentence ("Excluding
+// holidays.", "Telephone"), and a thank-you after "please leave a message" —
+// until a person actually speaks. The span used to stop at the first beep, so
+// those trailing lines were labeled Team Member. A channel that starts with
+// the caller does not. Courtesy lines on the other channel ("thank you so
+// much for your time", "bye bye") are the same recording when that channel
+// never says anything else.
 function preBeepGreetingIndexes(utterances, roster, leg) {
   const indexes = new Set();
   if (!utterances || !utterances.length || rosterMemberOnLeg(leg, roster)) return indexes;
@@ -371,26 +407,26 @@ function preBeepGreetingIndexes(utterances, roster, leg) {
     if (!byChannel.has(channel)) byChannel.set(channel, []);
     byChannel.get(channel).push(index);
   });
-  for (const group of byChannel.values()) {
+  const anchorChannels = [];
+  for (const [channel, group] of byChannel) {
     if (!isGreetingAnchor(utterances[group[0]].text, roster)) continue;
-    // A closure line ("out of the office", "will return on", "happy holidays")
-    // ends the greeting the same way a beep does, so a new sentence between
-    // the open and that line stays part of the recording.
-    const boundaries = group.filter((index) => (
-      isVoicemailBoundary(utterances[index].text) || isClosureAnnouncement(utterances[index].text, roster)
-    ));
-    if (!boundaries.length) continue;
-    const end = Math.max(...boundaries);
-    let sawIntro = false;
+    anchorChannels.push(channel);
+    let ended = false;
     for (const index of group) {
-      if (index > end) continue;
-      if (isLivePersonIntro(utterances[index].text, roster)) {
-        sawIntro = true;
+      if (ended) continue;
+      if (isLiveAgentTurn(utterances[index].text, roster)) {
+        ended = true;
         continue;
       }
-      if (sawIntro) continue;
       indexes.add(index);
     }
+  }
+  if (!anchorChannels.length) return indexes;
+  for (const [channel, group] of byChannel) {
+    if (anchorChannels.includes(channel)) continue;
+    const texts = group.map((index) => utterances[index].text);
+    if (!texts.length || texts.some((text) => !isRecordingCourtesy(text))) continue;
+    for (const index of group) indexes.add(index);
   }
   return indexes;
 }
@@ -444,7 +480,7 @@ function continuesRecordingPrompt(previous, current, roster) {
 }
 
 function systemRecordingPromptLine() {
-  return 'System recordings (never a live person, even if a name is spoken): the "this call may be recorded" announcement, the "thank you for calling" / "it\'s a great day here" greeting, the "we are currently assisting other callers" queue message and its continuation ("your call is very important to us", "please stay on the line"), the "best in custom blinds" tagline, the queue apology ("we apologize for the extended wait", "our representatives are currently helping other customers", "we will call you as soon as possible"), the after-hours greeting in Joshua\'s voice that asks the caller to leave their name, "if you have reached this message", carrier voicemail prompts ("your call has been forwarded to voicemail", "automated voice messaging system", "mailbox is full", "at the tone, please record your message", "when you have finished recording, you may hang up", "please leave a message after the tone"), the "no call parked on that extension" message, business-hours messages, IVR menus ("press 1", "press one", "if you would like to schedule a free in-home consultation", "for all other calls"), vendor hold queues ("estimated wait time", "save your place in line", "welcome to Bright"), prompts that ask the caller to enter a zip code, "Music" and "Beep" tokens, and any greeting played before the voicemail beep when no roster member answered, even if that greeting\'s wording is new. Out-of-office and holiday greetings are recordings whatever the holiday is: "out of the office", "office is closed", "closed for the holiday", "will return on" a date, "happy holidays", and the lines between the open and that greeting when no roster member answered. They are not a team member. Carrier intercepts ("unable to accept calls", "the number you have dialed", "you have reached a number", "not in service", "cannot be completed as dialed") are recordings, not the customer.';
+  return 'System recordings (never a live person, even if a name is spoken): the "this call may be recorded" announcement, the "thank you for calling" / "it\'s a great day here" greeting, the "we are currently assisting other callers" queue message and its continuation ("your call is very important to us", "please stay on the line"), the "best in custom blinds" tagline, the queue apology ("we apologize for the extended wait", "our representatives are currently helping other customers", "we will call you as soon as possible"), the after-hours greeting in Joshua\'s voice that asks the caller to leave their name, "if you have reached this message", carrier voicemail prompts ("your call has been forwarded to voicemail", "automated voice messaging system", "mailbox is full", "at the tone, please record your message", "when you have finished recording, you may hang up", "please leave a message after the tone"), the "no call parked on that extension" message, business-hours messages, IVR menus ("press 1", "press one", "if you would like to schedule a free in-home consultation", "for all other calls"), vendor hold queues ("estimated wait time", "save your place in line", "welcome to Bright"), prompts that ask the caller to enter a zip code, "Music" and "Beep" tokens, and any greeting played before the voicemail beep when no roster member answered, even if that greeting\'s wording is new. Out-of-office and holiday greetings are recordings whatever the holiday is: "out of the office", "office is closed", "closed for the holiday", "will return on" a date, "happy holidays", and the lines between the open and that greeting when no roster member answered. They are not a team member. When no roster member answered, the office channel stays the recording through the end of the announcement, including an ad-hoc training or closure line, a fragment split from the previous sentence, and a thank-you or patience line after "please leave a message". A thank-you or goodbye that is only that recording is not the customer. Carrier intercepts ("unable to accept calls", "the number you have dialed", "you have reached a number", "not in service", "cannot be completed as dialed") are recordings, not the customer.';
 }
 
 // Queue and voicemail wording, used to tell a one-sided inbound message apart
@@ -2093,6 +2129,8 @@ module.exports = {
   isOfficeClosureLine,
   isTranscriptRecordingPhrase,
   isSubstantiveCallerUtterance,
+  isRecordingCourtesy,
+  isGreetingAnchor,
   preBeepGreetingIndexes,
   isExternalBusinessGreeting,
   systemRecordingPromptLine,
