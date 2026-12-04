@@ -378,7 +378,16 @@ function recordingLooksUnanswered(text) {
     callParties.isQueueOrVoicemailCue(row.text)
     || callParties.isCarrierIntercept(row.text)
     || callParties.isClosureAnnouncement(row.text, book)
+    || callParties.isGreetingAnchor(row.text, book)
   ));
+}
+
+// Greeting, queue, or intercept only. A caller who left a real message is not
+// this, and neither is a live team member.
+function transcriptIsUnansweredRecording(text) {
+  if (transcriptShowsLiveConversation(text)) return false;
+  if (customerLeftSubstantiveMessage(text)) return false;
+  return recordingLooksUnanswered(text);
 }
 
 // A greeting or intercept with no live team member. Outcome follows whether
@@ -528,6 +537,21 @@ function finalizeTags(input = {}) {
   else if (routedAway) outcome = ensureRoutedOutcome(outcome);
   if (externalBusiness && saidWrongNumber && /wrong number/i.test(outcome)) outcome = 'info given';
   outcome = applyRecordingOnlyOutcome(outcome, input);
+
+  // A greeting, queue, or intercept with nobody on the line is not a customer
+  // conversation, even when the model describes the recording as one.
+  if (
+    input.callType !== 'internal'
+    && input.callType !== 'vendor'
+    && transcriptIsUnansweredRecording(input.transcriptText)
+    && intent !== 'Spam or solicitation'
+    && intent !== 'Wrong number'
+    && intent !== 'Internal team'
+    && intent !== 'Vendor or other business'
+    && intent !== NO_CONVERSATION
+  ) {
+    intent = NO_CONVERSATION;
+  }
 
   let adjustedType = callTypeAfterIntent(input.callType, intent);
   if (externalBusiness && adjustedType !== 'internal') adjustedType = 'vendor';
