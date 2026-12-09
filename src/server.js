@@ -394,17 +394,24 @@ async function archiveToDrive(recordingId, buffer, contentType, meta, options) {
                               externalNumber: meta.externalNumber || meta.dialString,
                   });
                   const topFolderId = process.env.GOOGLE_DRIVE_FOLDER_ID;
-                  const folder = await driveClient.getOrCreateCallFolder(topFolderId, folderName);
-                  const filename = `${folderName} - Recording.${ext}`;
+                  // Folder identity is this conversation / recording, not the display
+                  // name. The number is often still unknown here, and every other
+                  // call in this minute would otherwise find this folder by name.
+                  const folder = await driveClient.getOrCreateCallFolder(topFolderId, folderName, {
+                              conversationSpaceId: meta.conversationSpaceId,
+                              recordingId,
+                  });
+                  const storedName = folder.name || folderName;
+                  const filename = `${storedName} - Recording.${ext}`;
 
           const { webViewLink } = await driveClient.uploadRecording(buffer, contentType, filename, folder.id);
-                  console.log(`Archived recording ${recordingId} to Google Drive folder "${folderName}": ${webViewLink}`);
+                  console.log(`Archived recording ${recordingId} to Google Drive folder "${storedName}": ${webViewLink}`);
 
           if (meta.conversationSpaceId) {
                       interactions.recordRecordingLink(meta.conversationSpaceId, recordingId, webViewLink, {
                                   id: folder.id,
                                   webViewLink: folder.webViewLink,
-                                  name: folderName,
+                                  name: storedName,
                       }, options);
           } else {
                       console.log(

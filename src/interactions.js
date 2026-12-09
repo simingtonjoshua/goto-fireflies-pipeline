@@ -182,21 +182,30 @@
 //
 // SAME-CALL FOLDER DEDUP (added 2026-12-08): GoTo still sometimes delivers one
 // phone call as two conversationSpaceIds that never share an originatorId. They
-// finalize separately. getOrCreateCallFolder then finds the folder the first leg
-// already created (same display name), so both Heymarket notes and both Calls
-// rows point at one Drive folder. The dedup map missed them when the two legs
-// stored the outside number differently — "15307565903" vs "5307565903" — because
-// the key kept whatever digits arrived instead of E.164. A later transcript leg
-// can also end a minute or two after the no-transcript leg, outside the old
-// 2-minute start window and without overlapping call ranges. The map key is now
-// 11-digit E.164, the lookback is 10 minutes, and a shared Drive folder counts
-// the same as an overlapping call window. A second note is skipped when it adds
-// nothing. When the first note had no transcript and this one does, the richer
-// note is still posted and the decision is logged, and the Calls tab does not
-// gain a second Call ID. A later call to that number with a different folder and
-// no overlapping window still posts. Transfers stay one interaction via
-// originatorId / csrChain, and a conversationSpaceId that already finalized is
-// still dropped by wasRecentlyFinalized.
+// finalize separately. When both legs already know the outside number, they can
+// archive into one Drive folder (same display name). The dedup map missed them
+// when the two legs stored the outside number differently — "15307565903" vs
+// "5307565903" — because the key kept whatever digits arrived instead of E.164.
+// A later transcript leg can also end a minute or two after the no-transcript
+// leg, outside the old 2-minute start window and without overlapping call
+// ranges. The map key is now 11-digit E.164, the lookback is 10 minutes, and a
+// shared Drive folder counts the same as an overlapping call window. A second
+// note is skipped when it adds nothing. When the first note had no transcript
+// and this one does, the richer note is still posted and the decision is logged,
+// and the Calls tab does not gain a second Call ID. A later call to that number
+// with a different folder and no overlapping window still posts. A shared folder
+// never suppresses a note when the E.164 numbers differ. Transfers stay one
+// interaction via originatorId / csrChain, and a conversationSpaceId that
+// already finalized is still dropped by wasRecentlyFinalized.
+//
+// PER-CALL FOLDER (added 2026-12-09): the recording is archived before the
+// outside number is known, so the display name is "<time> - Inbound - unknown
+// number". Two different calls in the same minute (2026-12-08 11:04 AM PT,
+// (916) 458-2709 and (707) 344-7357) both found that name and landed in one
+// folder; a later rename labeled it with one of the numbers. Folder identity is
+// the conversationSpaceId / recording id. An unknown number never reuses a
+// folder by name. The transcript Doc renames the folder this interaction
+// already has instead of searching for the new name.
 
 const openaiClient = require('./openaiClient');
 const heymarketClient = require('./heymarketClient');
@@ -1628,8 +1637,53 @@ async function loadOutboundDialers(groupKey) {
             }
 }
 
+// The recording is often nested on the line that took the call. ENDING
+// participants are empty, and the call events report sometimes never marks
+// that line CONNECTED, so Team Member(s) stayed "unknown" even though the
+// recording owner was a roster person (2026-12-08 (707) 344-7357). A customer
+// or system owner is not an answerer. A report answerer already on the chain
+// is left as-is.
+function applyRecordingOwnerAnswerers(groupKey) {
+            if (!groupLooksInbound(groupKey)) return;
+            const book = roster.getRoster();
+            for (const id of conversationSpaceIdsFor(groupKey)) {
+                          const leg = legs.get(id);
+                          if (!leg) continue;
+                          if ((leg.csrChain || []).some((entry) => isRosterChainEntry(entry, book))) continue;
+                          const owners = recordingTeamOwners(leg);
+                          const seen = new Set();
+                          for (const owner of owners) {
+                                          const key = owner.extension || owner.name;
+                                          if (!key || seen.has(key)) continue;
+                                          if (!isRosterChainEntry(owner, book)) continue;
+                                          seen.add(key);
+                                          considerTeamMember(leg, {
+                                                          name: owner.name,
+                                                          extension: owner.extension,
+                                                          userKey: owner.userKey,
+                                                          answered: true,
+                                                          connected: true,
+                                          }, { requireAnswered: false, source: 'recording participant' });
+                          }
+            }
+}
+
+function recordingTeamOwners(leg) {
+            const map = (leg && leg.recordingOwners) || {};
+            const ordered = [];
+            const push = (owner) => {
+                          if (!owner || owner.role !== 'team') return;
+                          if (!owner.name && !owner.extension) return;
+                          ordered.push(owner);
+            };
+            if (leg && leg.recordingId && map[leg.recordingId]) push(map[leg.recordingId]);
+            for (const owner of Object.values(map)) push(owner);
+            return ordered;
+}
+
 async function attributeInboundAnswerers(groupKey) {
             await loadInboundAnswerers(groupKey);
+            applyRecordingOwnerAnswerers(groupKey);
             await recoverMissingNumbers(groupKey);
             applyTranscriptAnswerers(groupKey);
             await loadOutboundDialers(groupKey);
@@ -1773,30 +1827,31 @@ async function finalizeInteraction(groupKey) {
                                           pipedriveDeal: tagged.pipedriveDeal,
                           };
 
-              // Find-or-create the same per-call subfolder server.js's archiveToDrive already
-              // created (or will create) for this call's recording - both sides compute the
-              // folder name from the same callCreated/direction/externalNumber fields (see
-              // driveClient.buildCallFolderName), so this converges on the same folder rather
-              // than making a second one, regardless of which of the two ran first. Both the
-              // recording (named in server.js's archiveToDrive) and this transcript Doc are named
-              // with that same folder name as a prefix, so either file carries its own
-              // date/direction/phone context even when viewed outside the folder.
+              // The recording upload already created this interaction's folder (keyed by
+              // conversationSpaceId / recording id). Rename that folder once the outside
+              // number is known. Do not search Drive for the new display name: another
+              // call in the same minute may already have it, and the 2026-12-08 pair
+              // both started as "unknown number". If no folder exists yet, a known
+              // number may still find the folder another leg of this same call created.
               let folderLink = existingFolderLeg?.folderLink;
               let transcriptLink = '';
                 try {
                                 const topFolderId = process.env.GOOGLE_DRIVE_FOLDER_ID;
                                 const folderName = driveClient.buildCallFolderName({ callCreated, direction, externalNumber });
-                                // The recording is archived before the call events report is read, so its
-                                // folder can still say "unknown number". Rename that folder so the doc and
-                                // the audio stay together once the outside number is known.
-                                if (existingFolderLeg?.folderId && existingFolderLeg.folderName && existingFolderLeg.folderName !== folderName) {
-                                                try {
-                                                                await driveClient.renameFolder(existingFolderLeg.folderId, folderName);
-                                                } catch (err) {
-                                                                console.error(`Error renaming call folder ${existingFolderLeg.folderId} for interaction ${groupKey}: ${err.message}`);
-                                                }
+                                const folderIdentity = {
+                                                conversationSpaceId: existingFolderLeg?.conversationSpaceId || conversationSpaceIds[0],
+                                                recordingId: existingFolderLeg?.recordingId
+                                                  || legRecords.map((leg) => leg.recordingId).find(Boolean)
+                                                  || null,
+                                };
+                                if (existingFolderLeg?.folderId) {
+                                                driveClient.rememberCallFolder({
+                                                                id: existingFolderLeg.folderId,
+                                                                webViewLink: existingFolderLeg.folderLink,
+                                                                name: existingFolderLeg.folderName,
+                                                }, folderIdentity);
                                 }
-                                const folder = await driveClient.getOrCreateCallFolder(topFolderId, folderName);
+                                const folder = await driveClient.getOrCreateCallFolder(topFolderId, folderName, folderIdentity);
                                 folderLink = folder.webViewLink;
 
                   const docHtml = buildTranscriptDocHtml({
@@ -1949,6 +2004,7 @@ function resetForTests() {
             pendingHistory.length = 0;
             fetchedReportIds.clear();
             reportAssociations.clear();
+            driveClient.resetCallFolderCache();
 }
 
 function peekLeg(conversationSpaceId) {
@@ -1988,6 +2044,7 @@ module.exports = {
             setTranscriptFetcherForTests,
             recoverMissingTranscripts,
             describeForTests: describeGroup,
+            finalizeForTests: finalizeInteraction,
             planForTests: planForGroup,
             rememberFinalizedForTests: rememberFinalizedNumber,
             normalizeNumberForDedup,

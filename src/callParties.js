@@ -1693,6 +1693,8 @@ function postingPlan({
     const overlap = timeRangesOverlap(recent, { callCreated, callEnded });
     const sharedFolder = foldersMatch(folderId, folderName, recent);
     // Same Drive folder or an overlapping window: one phone call posted twice.
+    // sameCall already requires the same E.164 number. A folder shared with a
+    // different number is a different call and must not suppress this note.
     // close (starts within two minutes) still collapses empty twins. It does
     // not, by itself, turn a later real conversation into a duplicate.
     if (close || overlap || sharedFolder) {
