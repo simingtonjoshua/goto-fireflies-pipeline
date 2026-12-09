@@ -1645,6 +1645,13 @@ function otherHasContent(other) {
   return Boolean(other && other.substantive && !other.fragment);
 }
 
+function foldersMatch(folderId, folderName, other) {
+  if (!other) return false;
+  if (folderId && other.folderId && String(folderId) === String(other.folderId)) return true;
+  if (folderName && other.folderName && folderName === other.folderName) return true;
+  return false;
+}
+
 function postingPlan({
   externalNumber,
   externalConflict,
@@ -1656,6 +1663,8 @@ function postingPlan({
   hasTranscript = false,
   hasRecording = false,
   answered = null,
+  folderId = null,
+  folderName = null,
   now = Date.now(),
   openSiblings = [],
   recent = null,
@@ -1682,25 +1691,55 @@ function postingPlan({
   if (recent && recent.groupKey && sameCall(recent)) {
     const close = withinWindow(recent.callCreated, callCreated, SIBLING_WINDOW_MS);
     const overlap = timeRangesOverlap(recent, { callCreated, callEnded });
-    if (close || overlap) {
-      // A real conversation is never the leg we drop, including when an empty
-      // or one-line fragment for the same number already posted.
-      if (substantive && !fragment && (recent.substantive === false || recent.fragment)) {
+    const sharedFolder = foldersMatch(folderId, folderName, recent);
+    // Same Drive folder or an overlapping window: one phone call posted twice.
+    // sameCall already requires the same E.164 number. A folder shared with a
+    // different number is a different call and must not suppress this note.
+    // close (starts within two minutes) still collapses empty twins. It does
+    // not, by itself, turn a later real conversation into a duplicate.
+    if (close || overlap || sharedFolder) {
+      const sameCallSignal = overlap || sharedFolder;
+      const richerTranscript = Boolean(hasTranscript) && recent.hasTranscript !== true && !fragment;
+      if (richerTranscript && sameCallSignal) {
+        return {
+          action: 'post',
+          reason: 'richer transcript for a duplicate call',
+          dedupOf: recent.groupKey,
+          skipCallsRow: true,
+        };
+      }
+      // A real conversation is never the leg we drop when it does not share a
+      // folder or a call window with the note that already went out (immediate
+      // redial: different folder, no overlap).
+      if (substantive && !fragment && (recent.substantive === false || recent.fragment) && !sameCallSignal) {
         return { action: 'post', reason: 'substantive conversation' };
       }
       if (fragment && otherHasContent(recent)) {
         return { action: 'suppress', reason: 'fragment leg of a conversation', skipArtifacts: true };
       }
-      if (!substantive && recent.substantive === false && (close || overlap)) {
-        return { action: 'suppress', reason: 'same-minute duplicate with no conversation', skipArtifacts: true };
+      if (!substantive && recent.substantive === false && (close || sameCallSignal)) {
+        return {
+          action: 'suppress',
+          reason: 'same-minute duplicate with no conversation',
+          skipArtifacts: true,
+          dedupOf: recent.groupKey,
+        };
       }
-      if (overlap) {
-        return { action: 'suppress', reason: 'overlapping duplicate leg', skipArtifacts: true };
+      if (sameCallSignal) {
+        return {
+          action: 'suppress',
+          reason: 'overlapping duplicate leg',
+          skipArtifacts: true,
+          dedupOf: recent.groupKey,
+        };
       }
     }
   }
 
-  const sibling = openSiblings.find((other) => sameCall(other) && withinWindow(other.callCreated, callCreated, SIBLING_WINDOW_MS));
+  const sibling = openSiblings.find((other) => sameCall(other) && (
+    withinWindow(other.callCreated, callCreated, SIBLING_WINDOW_MS)
+    || foldersMatch(folderId, folderName, other)
+  ));
   if (sibling) {
     if (fragment && otherHasContent(sibling)) {
       return { action: 'suppress', reason: 'fragment leg of a conversation', skipArtifacts: true };

@@ -79,6 +79,7 @@ function resetDriveTransportForTests() {
         driveRequest = fetch;
         driveTokenProvider = null;
         cachedToken = null;
+        resetCallFolderCache();
 }
 
 async function currentAccessToken() {
@@ -126,11 +127,14 @@ function formatPhoneForDisplay(number) {
 
 // Builds the per-call subfolder name shared by both server.js (uploads the audio the
 // moment RECORDING_UPLOADED fires) and interactions.js (creates the transcript+summary
-// Doc once the interaction is finalized). Both call sites compute this from the same
-// call metadata (callCreated, direction, externalNumber), so getOrCreateCallFolder()
-// converges on the SAME subfolder regardless of which of the two runs first - the two
-// uploads are independent async operations that can finish in either order (see the
-// comment on recordRecordingLink in interactions.js).
+// Doc once the interaction is finalized). The display name is not the folder's
+// identity. Two calls in the same minute both archive before the outside number is
+// known, so both names are "<time> - Inbound - unknown number". Looking that name up
+// handed the second call the first call's folder, and a later rename stamped the
+// shared folder with one of the numbers (2026-12-08 11:04 AM PT). Identity is the
+// conversationSpaceId / recording id remembered below. A name lookup runs only for a
+// real phone number, so two legs of one call that already know the number can still
+// meet in one folder. An unknown number always creates a new folder.
 function buildCallFolderName({ callCreated, direction, externalNumber }) {
         const date = formatDateForFilename(callCreated);
         const time = (callCreated ? new Date(callCreated) : new Date()).toLocaleTimeString('en-US', {
@@ -143,35 +147,125 @@ function buildCallFolderName({ callCreated, direction, externalNumber }) {
         return `${date} ${time} - ${dir} - ${phone}`;
 }
 
-// Finds a subfolder by exact name directly under `parentId`, creating it if it doesn't
-// already exist yet. Idempotent by design (see buildCallFolderName above) so it's safe
-// to call from both the recording-upload path and the transcript-doc path for the same
-// call without creating two folders.
-async function getOrCreateCallFolder(parentId, folderName) {
-        const accessToken = await currentAccessToken();
-        const escapedName = folderName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-        const q = `'${parentId}' in parents and name = '${escapedName}' and mimeType = '${FOLDER_MIME}' and trashed = false`;
+// conversationSpaceId / recordingId -> { id, webViewLink, name }. The recording
+// upload and the transcript Doc for one interaction must reuse this folder even
+// after the display name changes. A second interaction must not find it by name
+// while the number is still unknown.
+const foldersByConversation = new Map();
+const foldersByRecording = new Map();
 
-  const listRes = await driveRequest(`${DRIVE_FILES_URL}?q=${encodeURIComponent(q)}&fields=files(id,webViewLink)&${ALL_DRIVES_LIST_PARAMS}`, {
-            headers: { Authorization: `Bearer ${accessToken}` },
-  });
-        if (listRes.ok) {
-                  const listData = await listRes.json();
-                  if (listData.files && listData.files[0]) return listData.files[0];
+function nameIsUnknownNumber(folderName) {
+        return /(?:^| - )unknown number(?:\s|$)/i.test(String(folderName || ''));
+}
+
+function unknownFolderSuffix(identity = {}) {
+        const raw = identity.conversationSpaceId || identity.recordingId || '';
+        const compact = String(raw).replace(/[^a-z0-9]/gi, '');
+        if (compact) return compact.slice(0, 8);
+        return Math.random().toString(16).slice(2, 10);
+}
+
+function folderForIdentity(identity = {}) {
+        if (identity.conversationSpaceId && foldersByConversation.has(identity.conversationSpaceId)) {
+                  return foldersByConversation.get(identity.conversationSpaceId);
         }
+        if (identity.recordingId && foldersByRecording.has(identity.recordingId)) {
+                  return foldersByRecording.get(identity.recordingId);
+        }
+        return null;
+}
 
-  const createRes = await driveRequest(`${DRIVE_FILES_URL}?fields=id,webViewLink&${ALL_DRIVES_WRITE_PARAMS}`, {
-            method: 'POST',
-            headers: {
-                        Authorization: `Bearer ${accessToken}`,
-                        'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ name: folderName, mimeType: FOLDER_MIME, parents: [parentId] }),
-  });
+function rememberFolderIdentity(folder, identity = {}) {
+        if (!folder || !folder.id) return;
+        const stored = {
+                  id: folder.id,
+                  webViewLink: folder.webViewLink || `https://drive.google.com/drive/folders/${folder.id}`,
+                  name: folder.name || '',
+        };
+        if (identity.conversationSpaceId) foldersByConversation.set(identity.conversationSpaceId, stored);
+        if (identity.recordingId) foldersByRecording.set(identity.recordingId, stored);
+}
+
+// Remembers a folder this interaction already archived into, so a later rename
+// updates that folder instead of looking up the new display name.
+function rememberCallFolder(folder, identity = {}) {
+        rememberFolderIdentity(folder, identity);
+}
+
+function resetCallFolderCache() {
+        foldersByConversation.clear();
+        foldersByRecording.clear();
+}
+
+async function createCallFolder(parentId, folderName) {
+        const accessToken = await currentAccessToken();
+        const createRes = await driveRequest(`${DRIVE_FILES_URL}?fields=id,webViewLink&${ALL_DRIVES_WRITE_PARAMS}`, {
+                  method: 'POST',
+                  headers: {
+                              Authorization: `Bearer ${accessToken}`,
+                              'Content-Type': 'application/json',
+                  },
+                  body: JSON.stringify({ name: folderName, mimeType: FOLDER_MIME, parents: [parentId] }),
+        });
         if (!createRes.ok) {
                   throw new Error(`Failed to create call folder "${folderName}" (${createRes.status}): ${await createRes.text()}`);
         }
-        return createRes.json();
+        const created = await createRes.json();
+        return { id: created.id, webViewLink: created.webViewLink, name: folderName };
+}
+
+async function findCallFolderByName(parentId, folderName) {
+        const accessToken = await currentAccessToken();
+        const escapedName = folderName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        const q = `'${parentId}' in parents and name = '${escapedName}' and mimeType = '${FOLDER_MIME}' and trashed = false`;
+        const listRes = await driveRequest(`${DRIVE_FILES_URL}?q=${encodeURIComponent(q)}&fields=files(id,webViewLink)&${ALL_DRIVES_LIST_PARAMS}`, {
+                  headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (!listRes.ok) return null;
+        const listData = await listRes.json();
+        const found = listData.files && listData.files[0];
+        if (!found) return null;
+        return { id: found.id, webViewLink: found.webViewLink, name: folderName };
+}
+
+// Returns the folder for this interaction. A conversationSpaceId or recordingId
+// that already has a folder always gets that folder back (renamed in place when
+// the outside number is now known). An unknown number never searches by name:
+// the display name is shared by every call in that minute, so a search would
+// attach this call to someone else's folder. A known number may still find the
+// folder another leg of the same call created under that exact name.
+async function getOrCreateCallFolder(parentId, folderName, identity = {}) {
+        const cached = folderForIdentity(identity);
+        if (cached) {
+                  if (folderName && cached.name && cached.name !== folderName && !nameIsUnknownNumber(folderName)) {
+                              try {
+                                          const renamed = await renameFolder(cached.id, folderName);
+                                          cached.name = (renamed && renamed.name) || folderName;
+                                          if (renamed && renamed.webViewLink) cached.webViewLink = renamed.webViewLink;
+                              } catch (err) {
+                                          // The recording is already in this folder. A failed rename must
+                                          // not send the transcript into a different call's folder.
+                              }
+                  }
+                  rememberFolderIdentity(cached, identity);
+                  return { id: cached.id, webViewLink: cached.webViewLink, name: cached.name };
+        }
+
+        if (nameIsUnknownNumber(folderName)) {
+                  const uniqueName = `${folderName} (${unknownFolderSuffix(identity)})`;
+                  const created = await createCallFolder(parentId, uniqueName);
+                  rememberFolderIdentity(created, identity);
+                  return created;
+        }
+
+        const existing = await findCallFolderByName(parentId, folderName);
+        if (existing) {
+                  rememberFolderIdentity(existing, identity);
+                  return existing;
+        }
+        const created = await createCallFolder(parentId, folderName);
+        rememberFolderIdentity(created, identity);
+        return created;
 }
 
 // Renames the top-level destination folder. One-off helper for the 2026-07-21 rename
@@ -289,6 +383,9 @@ module.exports = {
         extForContentType,
         buildCallFolderName,
         getOrCreateCallFolder,
+        rememberCallFolder,
+        resetCallFolderCache,
+        nameIsUnknownNumber,
         createTranscriptDoc,
         renameFolder,
         formatPacific,

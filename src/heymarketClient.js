@@ -127,5 +127,5 @@ throw new Error(`Failed to fetch Heymarket contact for ${digits} (${res.status})
 return res.json();
 }
 
-module.exports = { postPrivateNote, getContactByPhone };
+module.exports = { postPrivateNote, getContactByPhone, normalizePhoneNumber };
 

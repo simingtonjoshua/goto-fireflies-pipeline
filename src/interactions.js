@@ -179,6 +179,33 @@
 // timestamp proximity is no longer enough on its own. If either call is missing a
 // timestamp to compare, this still falls back to suppressing (the original, safer
 // default), so unknown cases don't regress to double-posting.
+//
+// SAME-CALL FOLDER DEDUP (added 2026-12-08): GoTo still sometimes delivers one
+// phone call as two conversationSpaceIds that never share an originatorId. They
+// finalize separately. When both legs already know the outside number, they can
+// archive into one Drive folder (same display name). The dedup map missed them
+// when the two legs stored the outside number differently — "15307565903" vs
+// "5307565903" — because the key kept whatever digits arrived instead of E.164.
+// A later transcript leg can also end a minute or two after the no-transcript
+// leg, outside the old 2-minute start window and without overlapping call
+// ranges. The map key is now 11-digit E.164, the lookback is 10 minutes, and a
+// shared Drive folder counts the same as an overlapping call window. A second
+// note is skipped when it adds nothing. When the first note had no transcript
+// and this one does, the richer note is still posted and the decision is logged,
+// and the Calls tab does not gain a second Call ID. A later call to that number
+// with a different folder and no overlapping window still posts. A shared folder
+// never suppresses a note when the E.164 numbers differ. Transfers stay one
+// interaction via originatorId / csrChain, and a conversationSpaceId that
+// already finalized is still dropped by wasRecentlyFinalized.
+//
+// PER-CALL FOLDER (added 2026-12-09): the recording is archived before the
+// outside number is known, so the display name is "<time> - Inbound - unknown
+// number". Two different calls in the same minute (2026-12-08 11:04 AM PT,
+// (916) 458-2709 and (707) 344-7357) both found that name and landed in one
+// folder; a later rename labeled it with one of the numbers. Folder identity is
+// the conversationSpaceId / recording id. An unknown number never reuses a
+// folder by name. The transcript Doc renames the folder this interaction
+// already has instead of searching for the new name.
 
 const openaiClient = require('./openaiClient');
 const heymarketClient = require('./heymarketClient');
@@ -210,11 +237,12 @@ const FINALIZE_MAX_WAIT_MS = 3 * 60 * 1000;
 const RECENTLY_FINALIZED_TTL_MS = 15 * 60 * 1000;
 
 // How long after finalizing an interaction for a given external phone number we'll
-// treat ANOTHER interaction finalizing for that SAME number as a duplicate leg of the
-// same call rather than a genuine new call (see DUPLICATE-LEG FIX above). Matches
-// FINALIZE_MAX_WAIT_MS since that's the longest a real leg of one call should ever take
-// to show up and finalize.
-const DUPLICATE_CALL_SUPPRESS_MS = 3 * 60 * 1000;
+// still consider a later interaction for that number as a possible duplicate leg
+// (see SAME-CALL FOLDER DEDUP above). Ten minutes covers a no-transcript finalize
+// followed by a slow transcript on the other conversationSpaceId. Posting is only
+// suppressed when the Drive folder or the call window also matches, so a genuine
+// second call a few minutes later (different folder, no overlap) still posts.
+const DUPLICATE_CALL_SUPPRESS_MS = 10 * 60 * 1000;
 
 // conversationSpaceId -> { legId, csrChain: [{name, extension, enteredAt}], externalName,
 // externalNumber, direction, dialString, callCreated, callEnded, accountKey,
@@ -237,12 +265,12 @@ const closeTimers = new Map();
 // conversationSpaceId -> finalizedAtMs (see SLOW-TRANSCRIPT FIX above)
 const recentlyFinalizedConversationSpaceIds = new Map();
 
-// normalized external phone number (digits only) -> { finalizedAtMs, groupKey,
-// callCreated, callEnded, direction } (see DUPLICATE-LEG FIX above; callCreated/callEnded added
-// per the DUPLICATE-LEG DEDUP FALSE POSITIVE FIX above, so a later call can check
-// whether its own time range actually overlaps this one before treating it as a
-// duplicate leg). direction is compared too: an inbound call and an outbound call
-// to the same number are not the same leg.
+// E.164 external phone number (11 digits for US, no "+") -> { finalizedAtMs, groupKey,
+// callCreated, callEnded, direction, substantive, fragment, hasTranscript, folderId,
+// folderName }. callCreated/callEnded let a later call check window overlap. folderId
+// / folderName catch the split where both legs archived into one Drive folder even
+// though their ranges do not overlap. direction is compared too: an inbound call and
+// an outbound call to the same number are not the same leg.
 const recentlyFinalizedByExternalNumber = new Map();
 
 // Call-history events that arrived before any call-state leg was known. Replayed
@@ -465,12 +493,34 @@ function wasRecentlyFinalized(conversationSpaceId) {
             return true;
 }
 
-// Digits-only phone number, used as the dedup key in recentlyFinalizedByExternalNumber
-// (see DUPLICATE-LEG FIX above). Returns null for an empty/unknown number so callers
-// never accidentally treat "no number" as a shared key across unrelated calls.
+// E.164 digits without a leading "+", same rule Heymarket posts with
+// (heymarketClient.normalizePhoneNumber). "5307565903" and "15307565903" are one
+// customer. Returns null for an empty/unknown number so callers never treat
+// "no number" as a shared key across unrelated calls.
 function normalizeNumberForDedup(phoneNumber) {
-            const digits = (phoneNumber || '').replace(/\D/g, '');
+            const digits = heymarketClient.normalizePhoneNumber(phoneNumber);
             return digits || null;
+}
+
+// Calls-tab Phone column. Always 11-digit E.164 when the interaction has a
+// number; "unknown" when it does not (review rows and missing numbers).
+function callsSheetPhone(externalNumber) {
+            return normalizeNumberForDedup(externalNumber) || 'unknown';
+}
+
+// A suppressed duplicate, and a richer follow-up note for a call that already
+// has a Calls row, must not add another Call ID.
+function includeCallsRow(plan) {
+            return Boolean(plan) && plan.action !== 'suppress' && !plan.skipCallsRow;
+}
+
+function dedupLogLine(groupKey, plan, externalNumber) {
+            if (!plan || !plan.dedupOf) return null;
+            const phone = callsSheetPhone(externalNumber);
+            const outcome = plan.action === 'post'
+                          ? 'Posting the richer transcript note and not adding a second Calls row.'
+                          : 'Not posting a second note.';
+            return `DEDUP: interaction ${groupKey} matches already-posted ${plan.dedupOf} for ${phone} (${plan.reason}). ${outcome}`;
 }
 
 // True if two calls' own time ranges actually intersect (see the DUPLICATE-LEG DEDUP
@@ -1002,6 +1052,15 @@ function describeGroup(groupKey) {
                           }
             }
 
+            const folderLeg = legRecords.find((leg) => leg.folderId || leg.folderName);
+            const folderId = (folderLeg && folderLeg.folderId) || null;
+            let folderName = (folderLeg && folderLeg.folderName) || null;
+            // The recording upload and this finalize compute the same name. Matching
+            // on it catches a second leg that has not stored the folder id yet.
+            if (!folderName && callCreated && externalNumber) {
+                          folderName = driveClient.buildCallFolderName({ callCreated, direction, externalNumber });
+            }
+
             return {
                           conversationSpaceIds,
                           legRecords,
@@ -1009,6 +1068,8 @@ function describeGroup(groupKey) {
                           csrPath: csrChain.map((entry) => roster.formatTeamMember(entry)),
                           externalNumber,
                           externalConflict,
+                          folderId,
+                          folderName,
                           externalName: legRecords.find((leg) => leg.externalName)?.externalName,
                           otherParty: legRecords.map((leg) => leg.otherParty).find((party) => party && (party.name || party.extension)) || null,
                           direction,
@@ -1047,14 +1108,24 @@ function siblingSnapshots(groupKey) {
                           }
                           if (leg.transcript) snap.hasTranscript = true;
                           if (leg.driveLink || leg.recordingId) snap.hasRecording = true;
+                          if (!snap.folderId && leg.folderId) snap.folderId = leg.folderId;
+                          if (!snap.folderName && leg.folderName) snap.folderName = leg.folderName;
                           const legAnswered = Boolean(leg.customerAnswered || (leg.csrChain || []).some((entry) => entry.answered));
                           if (legAnswered) snap.answered = true;
                           else if (snap.answered !== true && leg.explicitlyUnanswered) snap.answered = false;
             }
+            for (const snap of byGroup.values()) {
+                          if (snap.folderName || !snap.callCreated || !snap.externalNumber) continue;
+                          snap.folderName = driveClient.buildCallFolderName({
+                                          callCreated: snap.callCreated,
+                                          direction: snap.direction,
+                                          externalNumber: snap.externalNumber,
+                          });
+            }
             return [...byGroup.values()];
 }
 
-function planForGroup(groupKey, described) {
+function planForGroup(groupKey, described, now = Date.now()) {
             if (described.suppressPost) {
                           return {
                                           action: 'suppress',
@@ -1066,7 +1137,7 @@ function planForGroup(groupKey, described) {
             const prior = normalized ? recentlyFinalizedByExternalNumber.get(normalized) : null;
             const recent = prior
               && prior.groupKey !== groupKey
-              && Date.now() - prior.finalizedAtMs < DUPLICATE_CALL_SUPPRESS_MS
+              && now - prior.finalizedAtMs < DUPLICATE_CALL_SUPPRESS_MS
               ? prior
               : null;
             return callParties.postingPlan({
@@ -1080,8 +1151,11 @@ function planForGroup(groupKey, described) {
                           hasTranscript: described.hasTranscript,
                           hasRecording: described.hasRecording,
                           answered: described.answered,
+                          folderId: described.folderId,
+                          folderName: described.folderName,
                           openSiblings: siblingSnapshots(groupKey),
                           recent,
+                          now,
             });
 }
 
@@ -1103,9 +1177,12 @@ function rememberFinalizedNumber(groupKey, described) {
                           callCreated: described.callCreated,
                           callEnded: described.callEnded,
                           direction: described.direction,
-                          externalNumber: described.externalNumber,
+                          externalNumber: normalized,
                           substantive: described.substantive === true,
                           fragment: described.fragment === true,
+                          hasTranscript: described.hasTranscript === true,
+                          folderId: described.folderId || null,
+                          folderName: described.folderName || null,
             });
 }
 
@@ -1560,8 +1637,53 @@ async function loadOutboundDialers(groupKey) {
             }
 }
 
+// The recording is often nested on the line that took the call. ENDING
+// participants are empty, and the call events report sometimes never marks
+// that line CONNECTED, so Team Member(s) stayed "unknown" even though the
+// recording owner was a roster person (2026-12-08 (707) 344-7357). A customer
+// or system owner is not an answerer. A report answerer already on the chain
+// is left as-is.
+function applyRecordingOwnerAnswerers(groupKey) {
+            if (!groupLooksInbound(groupKey)) return;
+            const book = roster.getRoster();
+            for (const id of conversationSpaceIdsFor(groupKey)) {
+                          const leg = legs.get(id);
+                          if (!leg) continue;
+                          if ((leg.csrChain || []).some((entry) => isRosterChainEntry(entry, book))) continue;
+                          const owners = recordingTeamOwners(leg);
+                          const seen = new Set();
+                          for (const owner of owners) {
+                                          const key = owner.extension || owner.name;
+                                          if (!key || seen.has(key)) continue;
+                                          if (!isRosterChainEntry(owner, book)) continue;
+                                          seen.add(key);
+                                          considerTeamMember(leg, {
+                                                          name: owner.name,
+                                                          extension: owner.extension,
+                                                          userKey: owner.userKey,
+                                                          answered: true,
+                                                          connected: true,
+                                          }, { requireAnswered: false, source: 'recording participant' });
+                          }
+            }
+}
+
+function recordingTeamOwners(leg) {
+            const map = (leg && leg.recordingOwners) || {};
+            const ordered = [];
+            const push = (owner) => {
+                          if (!owner || owner.role !== 'team') return;
+                          if (!owner.name && !owner.extension) return;
+                          ordered.push(owner);
+            };
+            if (leg && leg.recordingId && map[leg.recordingId]) push(map[leg.recordingId]);
+            for (const owner of Object.values(map)) push(owner);
+            return ordered;
+}
+
 async function attributeInboundAnswerers(groupKey) {
             await loadInboundAnswerers(groupKey);
+            applyRecordingOwnerAnswerers(groupKey);
             await recoverMissingNumbers(groupKey);
             applyTranscriptAnswerers(groupKey);
             await loadOutboundDialers(groupKey);
@@ -1633,6 +1755,8 @@ async function finalizeInteraction(groupKey) {
             if (plan.action === 'post' || (plan.action === 'suppress' && /duplicate|overlapping/i.test(plan.reason))) {
                           rememberFinalizedNumber(groupKey, described);
             }
+            const dedupLine = dedupLogLine(groupKey, plan, described.externalNumber);
+            if (dedupLine) console.log(dedupLine);
             if (plan.action === 'suppress' || plan.skipArtifacts) {
                           console.log(`Interaction ${groupKey} not posted (${plan.reason}).`);
                           await releaseHeldAudio(conversationSpaceIds, legRecords.some((leg) => leg.cardFlagged));
@@ -1641,7 +1765,7 @@ async function finalizeInteraction(groupKey) {
             }
 
             const existingFolderLeg = legRecords.find((leg) => leg.folderId);
-            const sheetPhone = plan.action === 'post' ? (externalNumber || 'unknown') : 'unknown';
+            const sheetPhone = plan.action === 'post' ? callsSheetPhone(externalNumber) : 'unknown';
 
             console.log('INTERACTION READY FOR SUMMARY:', JSON.stringify({
                           groupKey,
@@ -1703,30 +1827,31 @@ async function finalizeInteraction(groupKey) {
                                           pipedriveDeal: tagged.pipedriveDeal,
                           };
 
-              // Find-or-create the same per-call subfolder server.js's archiveToDrive already
-              // created (or will create) for this call's recording - both sides compute the
-              // folder name from the same callCreated/direction/externalNumber fields (see
-              // driveClient.buildCallFolderName), so this converges on the same folder rather
-              // than making a second one, regardless of which of the two ran first. Both the
-              // recording (named in server.js's archiveToDrive) and this transcript Doc are named
-              // with that same folder name as a prefix, so either file carries its own
-              // date/direction/phone context even when viewed outside the folder.
+              // The recording upload already created this interaction's folder (keyed by
+              // conversationSpaceId / recording id). Rename that folder once the outside
+              // number is known. Do not search Drive for the new display name: another
+              // call in the same minute may already have it, and the 2026-12-08 pair
+              // both started as "unknown number". If no folder exists yet, a known
+              // number may still find the folder another leg of this same call created.
               let folderLink = existingFolderLeg?.folderLink;
               let transcriptLink = '';
                 try {
                                 const topFolderId = process.env.GOOGLE_DRIVE_FOLDER_ID;
                                 const folderName = driveClient.buildCallFolderName({ callCreated, direction, externalNumber });
-                                // The recording is archived before the call events report is read, so its
-                                // folder can still say "unknown number". Rename that folder so the doc and
-                                // the audio stay together once the outside number is known.
-                                if (existingFolderLeg?.folderId && existingFolderLeg.folderName && existingFolderLeg.folderName !== folderName) {
-                                                try {
-                                                                await driveClient.renameFolder(existingFolderLeg.folderId, folderName);
-                                                } catch (err) {
-                                                                console.error(`Error renaming call folder ${existingFolderLeg.folderId} for interaction ${groupKey}: ${err.message}`);
-                                                }
+                                const folderIdentity = {
+                                                conversationSpaceId: existingFolderLeg?.conversationSpaceId || conversationSpaceIds[0],
+                                                recordingId: existingFolderLeg?.recordingId
+                                                  || legRecords.map((leg) => leg.recordingId).find(Boolean)
+                                                  || null,
+                                };
+                                if (existingFolderLeg?.folderId) {
+                                                driveClient.rememberCallFolder({
+                                                                id: existingFolderLeg.folderId,
+                                                                webViewLink: existingFolderLeg.folderLink,
+                                                                name: existingFolderLeg.folderName,
+                                                }, folderIdentity);
                                 }
-                                const folder = await driveClient.getOrCreateCallFolder(topFolderId, folderName);
+                                const folder = await driveClient.getOrCreateCallFolder(topFolderId, folderName, folderIdentity);
                                 folderLink = folder.webViewLink;
 
                   const docHtml = buildTranscriptDocHtml({
@@ -1761,9 +1886,12 @@ async function finalizeInteraction(groupKey) {
                           }
 
                           // Sheet row is the Calls index. A suppressed duplicate does not get a
-                          // second row. A call with no number, or two different numbers, is logged
-                          // with phone "unknown" so it can be reviewed without landing on a thread.
-                          if (plan.action !== 'suppress') {
+                          // second row. A richer transcript note for a call that already has a
+                          // row posts to Heymarket and does not add another Call ID. Phone is
+                          // 11-digit E.164. A call with no number, or two different numbers, is
+                          // logged with phone "unknown" so it can be reviewed without landing
+                          // on a thread.
+                          if (includeCallsRow(plan)) {
                                           try {
                                                           const spreadsheetId = await sheetsClient.getOrCreateFeedbackSheet();
                                                           await sheetsClient.appendRow(spreadsheetId, 'Calls', [
@@ -1777,6 +1905,8 @@ async function finalizeInteraction(groupKey) {
                                           } catch (err) {
                                                           console.error(`Error logging interaction ${groupKey} to the Calls feedback sheet:`, err);
                                           }
+                          }
+                          if (plan.action !== 'suppress') {
                                           await sheetsClient.appendIntentCall(callIntent.intentSheetRow({
                                                           callCreated,
                                                           externalNumber: sheetPhone,
@@ -1874,6 +2004,7 @@ function resetForTests() {
             pendingHistory.length = 0;
             fetchedReportIds.clear();
             reportAssociations.clear();
+            driveClient.resetCallFolderCache();
 }
 
 function peekLeg(conversationSpaceId) {
@@ -1913,6 +2044,13 @@ module.exports = {
             setTranscriptFetcherForTests,
             recoverMissingTranscripts,
             describeForTests: describeGroup,
+            finalizeForTests: finalizeInteraction,
+            planForTests: planForGroup,
+            rememberFinalizedForTests: rememberFinalizedNumber,
+            normalizeNumberForDedup,
+            callsSheetPhone,
+            includeCallsRow,
+            dedupLogLine,
             parkOrphanTranscript,
             attachParkedOrphan,
             abandonOrphan,

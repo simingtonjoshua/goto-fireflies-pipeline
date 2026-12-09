@@ -58,6 +58,63 @@ describe('Drive shared-drive flags', () => {
     assert.doesNotMatch(create.url, /includeItemsFromAllDrives/);
   });
 
+  it('does not reuse a folder by name when the number is unknown', async () => {
+    driveClient.resetDriveTransportForTests();
+    const calls = [];
+    let created = 0;
+    driveClient.setDriveTransportForTests({
+      tokenProvider: async () => 'token',
+      fetch: async (url, options = {}) => {
+        calls.push({ url: String(url), method: options.method || 'GET', body: options.body ? String(options.body) : '' });
+        if ((options.method || 'GET') === 'GET') {
+          return jsonResponse(200, { files: [{ id: 'shared-unknown', webViewLink: 'https://drive.google.com/drive/folders/shared-unknown' }] });
+        }
+        created += 1;
+        const id = `created-${created}`;
+        return jsonResponse(200, { id, webViewLink: `https://drive.google.com/drive/folders/${id}` });
+      },
+    });
+    const unknownName = '2026-12-08 11:04 AM - Inbound - unknown number';
+    const first = await driveClient.getOrCreateCallFolder('parent-1', unknownName, {
+      conversationSpaceId: 'conv-will',
+      recordingId: 'rec-will',
+    });
+    const second = await driveClient.getOrCreateCallFolder('parent-1', unknownName, {
+      conversationSpaceId: 'conv-plumas',
+      recordingId: 'rec-plumas',
+    });
+    assert.equal(first.id, 'created-1');
+    assert.equal(second.id, 'created-2');
+    assert.notEqual(first.name, second.name);
+    assert.match(first.name, /unknown number \(convwill\)/);
+    assert.match(second.name, /unknown number \(convplum\)/);
+    assert.equal(calls.some((call) => call.method === 'GET'), false);
+    const again = await driveClient.getOrCreateCallFolder('parent-1', unknownName, {
+      conversationSpaceId: 'conv-will',
+      recordingId: 'rec-will',
+    });
+    assert.equal(again.id, first.id);
+    assert.equal(created, 2);
+  });
+
+  it('reuses a known-number folder by name for another leg of that call', async () => {
+    driveClient.resetDriveTransportForTests();
+    const calls = [];
+    driveClient.setDriveTransportForTests({
+      tokenProvider: async () => 'token',
+      fetch: async (url, options = {}) => {
+        calls.push({ url: String(url), method: options.method || 'GET' });
+        return jsonResponse(200, { files: [{ id: 'existing', webViewLink: 'https://drive.google.com/drive/folders/existing' }] });
+      },
+    });
+    const name = '2026-12-07 2:08 PM - Outbound - (530) 756-5903';
+    const first = await driveClient.getOrCreateCallFolder('parent-1', name, { conversationSpaceId: 'conv-empty' });
+    const second = await driveClient.getOrCreateCallFolder('parent-1', name, { conversationSpaceId: 'conv-transcript' });
+    assert.equal(first.id, 'existing');
+    assert.equal(second.id, 'existing');
+    assert.equal(calls.every((call) => call.method === 'GET'), true);
+  });
+
   it('reuses a call folder from a shared-drive list', async () => {
     driveClient.resetDriveTransportForTests();
     const calls = [];
